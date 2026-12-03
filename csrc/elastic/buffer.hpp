@@ -556,11 +556,12 @@ public:
     std::optional<EventHandle> stream_control_epilogue(const std::vector<std::optional<torch::Tensor>>& tensors,
                                                        const at::cuda::CUDAStream& compute_stream,
                                                        const bool& allocate_on_comm_stream,
-                                                       const bool& async_with_compute_stream) const {
+                                                       const bool& async_with_compute_stream,
+                                                       const bool epi_on_comp = false) const {
         // Ensure memory access safety between two streams
         std::optional<EventHandle> event;
         if (async_with_compute_stream) {
-            event = EventHandle(comm_stream);
+            event = EventHandle(epi_on_comp ? compute_stream : comm_stream);
 
             // NOTES: this environment only applies to V2 APIs
             if (get_env<int>("EP_AVOID_RECORD_STREAM", 0)) {
@@ -571,7 +572,7 @@ public:
                     t->record_stream(comm_stream);
                 }
             }
-        } else {
+        } else if (!epi_on_comp) {
             stream_wait(compute_stream, comm_stream);
         }
 
@@ -1122,8 +1123,17 @@ public:
         }
         EP_HOST_ASSERT(psum_num_recv_tokens_per_expert.size(0) == num_local_experts);
 
-        // Launch copy kernels with full SMs
-        stream_control_before_epilogue(previous_event_before_epilogue);
+        // Launch copy kernels (optionally on compute_stream via EP_EPI_ON_COMPUTE=1 / EP_EPI_SMS=<N>)
+        const bool epi_on_comp = get_env<int>("EP_EPI_ON_COMPUTE", 0) != 0 && (compute_stream != comm_stream);
+        const int epi_sms = get_env<int>("EP_EPI_SMS", jit::device_runtime->get_num_sms());
+        const auto& epi_stream = epi_on_comp ? compute_stream : comm_stream;
+        if (epi_on_comp) {
+            if (previous_event_before_epilogue.has_value())
+                stream_wait(compute_stream, previous_event_before_epilogue.value());
+            stream_wait(compute_stream, comm_stream);
+        } else {
+            stream_control_before_epilogue(previous_event_before_epilogue);
+        }
         launch_dispatch_copy_epilogue(buffer, workspace,
                                       psum_num_recv_tokens_per_scaleup_rank.data_ptr<int>(),
                                       psum_num_recv_tokens_per_expert.data_ptr<int>(),
@@ -1138,12 +1148,12 @@ public:
                                       num_experts, num_topk, expert_alignment,
                                       nccl_context->scaleout_rank_idx, nccl_context->scaleup_rank_idx,
                                       nccl_context->num_scaleout_ranks, nccl_context->num_scaleup_ranks,
-                                      jit::device_runtime->get_num_sms(),
+                                      epi_sms,
                                       jit::device_runtime->get_num_smem_bytes(),
                                       num_channels,
                                       do_expand, cached_mode,
                                       do_zero_padding,
-                                      comm_stream);
+                                      epi_stream);
 
         // Stream control
         const auto event = stream_control_epilogue(
@@ -1159,7 +1169,7 @@ public:
              token_metadata_at_forward,
              channel_linked_list},
             compute_stream,
-            allocate_on_comm_stream, async_with_compute_stream);
+            allocate_on_comm_stream, async_with_compute_stream, epi_on_comp);
 
         return {recv_x, recv_sf,
                 recv_topk_idx, recv_topk_weights,
@@ -1311,8 +1321,17 @@ public:
             combined_topk_weights_ptr = combined_topk_weights->data_ptr<float>();
         }
 
-        // Combine pushed data
-        stream_control_before_epilogue(previous_event_before_epilogue);
+        // Combine pushed data (optionally on compute_stream via EP_EPI_ON_COMPUTE=1 / EP_EPI_SMS=<N>)
+        const bool epi_on_comp = get_env<int>("EP_EPI_ON_COMPUTE", 0) != 0 && (compute_stream != comm_stream);
+        const int epi_sms = get_env<int>("EP_EPI_SMS", jit::device_runtime->get_num_sms());
+        const auto& epi_stream = epi_on_comp ? compute_stream : comm_stream;
+        if (epi_on_comp) {
+            if (previous_event_before_epilogue.has_value())
+                stream_wait(compute_stream, previous_event_before_epilogue.value());
+            stream_wait(compute_stream, comm_stream);
+        } else {
+            stream_control_before_epilogue(previous_event_before_epilogue);
+        }
         launch_combine_reduce_epilogue(combined_x.data_ptr(),
                                        combined_topk_weights_ptr,
                                        combined_topk_idx.data_ptr<topk_idx_t>(),
@@ -1323,10 +1342,10 @@ public:
                                        bias_ptrs[0], bias_ptrs[1],
                                        nccl_context->num_scaleout_ranks, nccl_context->num_scaleup_ranks,
                                        nccl_context->scaleout_rank_idx, nccl_context->scaleup_rank_idx,
-                                       jit::device_runtime->get_num_sms(),
+                                       epi_sms,
                                        jit::device_runtime->get_num_smem_bytes(),
                                        use_expanded_layout, allow_multiple_reduction,
-                                       comm_stream);
+                                       epi_stream);
 
         // Stream control
         const auto event = stream_control_epilogue(
@@ -1338,7 +1357,7 @@ public:
              token_metadata_at_forward,
              channel_linked_list},
             compute_stream,
-            allocate_on_comm_stream, async_with_compute_stream);
+            allocate_on_comm_stream, async_with_compute_stream, epi_on_comp);
         return {combined_x, combined_topk_weights, event};
     }
 };
